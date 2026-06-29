@@ -1,0 +1,685 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="TradeEdge">
+<meta name="theme-color" content="#0a0a0f">
+<title>TradeEdge Journal</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js"></script>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+body { background:#0a0a0f; color:#e8e8f0; font-family:'Inter',sans-serif; overscroll-behavior:none; }
+::-webkit-scrollbar { display:none; }
+select option { background:#111118; }
+input[type=date]::-webkit-calendar-picker-indicator { filter:invert(1) opacity(0.4); }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect, useRef } = React;
+
+const C = {
+  bg:"#0a0a0f", bg2:"#111118", card:"#16161f", border:"#22223a",
+  accent:"#7c6dff", green:"#00e5a0", red:"#ff4d6a", yellow:"#ffb800",
+  text:"#e8e8f0", muted:"#8888aa", dim:"#4a4a6a"
+};
+
+const SESSIONS = ["Asian","London","NY","Autre"];
+const STRUCTURES = ["Haussier","Baissier","Range","Range → Haussier","Range → Baissier","Haussier → Baissier","Baissier → Haussier","Haussier → Range","Baissier → Range"];
+const OUTCOMES = ["Win","Small Win","B/E","Loss"];
+const DAYS_FR = ["Dim","Lun","Mar","Mer","Jeu","Ven","Sam"];
+const MONTHS_FR = ["Janvier","Février","Mars","Avril","Mai","Juin","Juillet","Août","Septembre","Octobre","Novembre","Décembre"];
+
+// ─── STOCKAGE CLOUD PERMANENT (kvdb.io - gratuit, sans compte) ───
+// Chaque appareil a un ID unique → ses données vivent sur kvdb.io pour toujours
+
+function getDeviceId() {
+  let id = localStorage.getItem("te_device_id");
+  if (!id) {
+    id = "te_" + Math.random().toString(36).slice(2,10) + Math.random().toString(36).slice(2,6);
+    localStorage.setItem("te_device_id", id);
+  }
+  return id;
+}
+
+const KVDB_BUCKET = "BkMvNpXqR8strade"; // bucket dédié TradeEdge
+
+async function cloudLoad(key) {
+  try {
+    const r = await fetch(`https://kvdb.io/${KVDB_BUCKET}/${key}`, { cache: "no-store" });
+    if (!r.ok) return null;
+    const text = await r.text();
+    if (!text || text === "null") return null;
+    return JSON.parse(text);
+  } catch { return null; }
+}
+
+async function cloudSave(key, data) {
+  try {
+    await fetch(`https://kvdb.io/${KVDB_BUCKET}/${key}`, {
+      method: "PUT",
+      body: JSON.stringify(data)
+    });
+  } catch(e) { console.warn("cloud save failed", e); }
+}
+
+function loadTrades(){ try{ return JSON.parse(localStorage.getItem("te_trades")||"[]"); }catch{ return []; } }
+function loadPlan(){ try{ return {ddDay:1,ddWeek:3,ddMonth:10,riskPer:0.5,text:"",...JSON.parse(localStorage.getItem("te_plan")||"{}")}; }catch{ return {ddDay:1,ddWeek:3,ddMonth:10,riskPer:0.5,text:""}; } }
+
+function saveAll(trades, plan) {
+  try{ localStorage.setItem("te_trades", JSON.stringify(trades)); }catch{}
+  try{ localStorage.setItem("te_plan",   JSON.stringify(plan));   }catch{}
+  const did = getDeviceId();
+  cloudSave(did + "_t", trades).catch(()=>{});
+  cloudSave(did + "_p", plan).catch(()=>{});
+}
+
+async function hydrateFromCloud(setTR, setPL, setSync) {
+  setSync("syncing");
+  const did = getDeviceId();
+  try {
+    const [cloudTrades, cloudPlan] = await Promise.all([
+      cloudLoad(did + "_t"),
+      cloudLoad(did + "_p")
+    ]);
+    if (cloudTrades && Array.isArray(cloudTrades) && cloudTrades.length > 0) {
+      try{ localStorage.setItem("te_trades", JSON.stringify(cloudTrades)); }catch{}
+      setTR(cloudTrades);
+    } else {
+      // Première visite sur ce navigateur → push données locales vers cloud
+      const lt = loadTrades();
+      if(lt.length > 0) cloudSave(did + "_t", lt).catch(()=>{});
+    }
+    if (cloudPlan) {
+      try{ localStorage.setItem("te_plan", JSON.stringify(cloudPlan)); }catch{}
+      setPL({ ddDay:1,ddWeek:3,ddMonth:10,riskPer:0.5,text:"", ...cloudPlan });
+    } else {
+      const lp = loadPlan();
+      cloudSave(did + "_p", lp).catch(()=>{});
+    }
+    setSync("ok");
+  } catch { setSync("offline"); }
+}
+
+function fmt(str){ if(!str) return ""; const d=new Date(str+"T00:00:00"); return d.toLocaleDateString("fr-FR",{day:"numeric",month:"short"}); }
+function avg(arr){ return arr.length ? arr.reduce((a,b)=>a+b,0)/arr.length : 0; }
+function oEmoji(o){ return o==="Win"?"✅":o==="Small Win"?"🟡":o==="B/E"?"⚪":"❌"; }
+
+// ─── STYLE HELPERS ───
+const card = {background:C.card,border:`1px solid ${C.border}`,borderRadius:14,padding:14,marginBottom:12};
+const inp = {background:C.bg,border:`1px solid ${C.border}`,borderRadius:9,color:C.text,padding:"9px 12px",fontFamily:"inherit",fontSize:14,width:"100%",outline:"none",boxSizing:"border-box"};
+const lbl = {fontSize:10,color:C.muted,textTransform:"uppercase",letterSpacing:0.8,marginBottom:4,fontWeight:600,display:"block"};
+
+function btn(v){
+  return {border:"none",borderRadius:10,padding:"11px 18px",fontFamily:"inherit",fontSize:14,fontWeight:600,cursor:"pointer",flex:1,
+    background:v==="primary"?C.accent:v==="danger"?"rgba(255,77,106,0.15)":C.card,
+    color:v==="primary"?"white":v==="danger"?C.red:C.text,
+    border:v==="danger"?`1px solid ${C.red}`:`1px solid ${C.border}`};
+}
+function chip(a){ return {background:a?C.accent:C.card,border:`1px solid ${a?C.accent:C.border}`,borderRadius:20,padding:"5px 12px",fontSize:12,color:a?"white":C.muted,cursor:"pointer",whiteSpace:"nowrap",fontFamily:"inherit",fontWeight:a?600:400}; }
+function tog(a,col){
+  const c=col==="green"?C.green:col==="red"?C.red:col==="yellow"?C.yellow:C.accent;
+  return {background:a?`${c}22`:C.bg,border:`1px solid ${a?c:C.border}`,borderRadius:8,padding:"7px 12px",fontSize:12,color:a?c:C.muted,cursor:"pointer",fontFamily:"inherit",whiteSpace:"nowrap"};
+}
+
+// ─── SUBCOMPONENTS ───
+function Toggle({options,value,onChange,colorFn}){
+  return <div style={{display:"flex",gap:6,flexWrap:"wrap"}}>
+    {options.map(o=><button key={o} style={tog(value===o,colorFn?colorFn(o):undefined)} onClick={()=>onChange(o)}>{o}</button>)}
+  </div>;
+}
+
+function StatCard({label,value,sub,color}){
+  return <div style={{background:C.card,border:`1px solid ${C.border}`,borderRadius:12,padding:12}}>
+    <div style={{fontSize:10,color:C.muted,textTransform:"uppercase",letterSpacing:0.8,marginBottom:4}}>{label}</div>
+    <div style={{fontFamily:"monospace",fontSize:16,fontWeight:700,color:color||C.text}}>{value}</div>
+    {sub&&<div style={{fontSize:10,color:C.muted,marginTop:2,fontFamily:"monospace"}}>{sub}</div>}
+  </div>;
+}
+
+function PBar({used,max,label}){
+  const pct=max>0?Math.min(100,(used/max)*100):0;
+  const bc=pct>80?C.red:pct>50?C.yellow:C.green;
+  return <div style={{marginBottom:8}}>
+    <div style={{display:"flex",justifyContent:"space-between",fontSize:11,marginBottom:3}}>
+      <span style={{color:C.muted}}>{label}</span>
+      <span style={{fontFamily:"monospace",color:bc}}>{used.toFixed(2)}% / {max}%</span>
+    </div>
+    <div style={{height:6,background:C.bg,borderRadius:3}}>
+      <div style={{height:"100%",width:pct+"%",background:bc,borderRadius:3,transition:"width .3s"}}/>
+    </div>
+  </div>;
+}
+
+function Modal({open,onClose,title,children}){
+  if(!open) return null;
+  return <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,.78)",zIndex:200,display:"flex",alignItems:"flex-end",justifyContent:"center"}} onClick={e=>e.target===e.currentTarget&&onClose()}>
+    <div style={{background:C.bg2,border:`1px solid ${C.border}`,borderRadius:"20px 20px 0 0",width:"100%",maxWidth:540,maxHeight:"92vh",overflowY:"auto",paddingBottom:32}}>
+      <div style={{width:36,height:4,background:C.border,borderRadius:2,margin:"12px auto 0"}}/>
+      <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",padding:"14px 16px",borderBottom:`1px solid ${C.border}`}}>
+        <div style={{fontWeight:700,fontSize:16}}>{title}</div>
+        <button style={{background:C.card,border:`1px solid ${C.border}`,borderRadius:8,color:C.muted,padding:"6px 10px",cursor:"pointer",fontSize:16}} onClick={onClose}>✕</button>
+      </div>
+      <div style={{padding:16,display:"flex",flexDirection:"column",gap:14}}>{children}</div>
+    </div>
+  </div>;
+}
+
+// ─── TRADE FORM ───
+const EF={date:new Date().toISOString().split("T")[0],pair:"",type:"",position:"Long",session:"NY",structure:"",rr:"",pnl:"",outcome:"Loss",hasNews:false,news:"",confluences:"",notes:"",images:[]};
+
+function TradeForm({open,onClose,onSave,initial}){
+  const [f,setF]=useState(EF);
+  const [pImgs,setPImgs]=useState([]);
+  const fRef=useRef();
+
+  useEffect(()=>{
+    if(open){ setF(initial?{...EF,...initial}:{...EF,date:new Date().toISOString().split("T")[0]}); setPImgs([]); }
+  },[open,initial]);
+
+  const set=(k,v)=>setF(p=>({...p,[k]:v}));
+
+  function handleImgs(e){
+    Array.from(e.target.files).forEach(file=>{
+      const r=new FileReader(); r.onload=ev=>setPImgs(p=>[...p,ev.target.result]); r.readAsDataURL(file);
+    });
+  }
+  function submit(){
+    if(!f.pair.trim()){alert("Paire requise");return;}
+    onSave({...f,pair:f.pair.toUpperCase(),id:initial?.id||Date.now().toString(),images:[...(initial?.images||[]),...pImgs]});
+  }
+  const oc=(o)=>o==="Win"?"green":o==="Small Win"?"yellow":o==="B/E"?"yellow":"red";
+
+  return <Modal open={open} onClose={onClose} title={initial?"Modifier le trade":"Nouveau Trade"}>
+    <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10}}>
+      <div><label style={lbl}>Date</label><input type="date" style={inp} value={f.date} onChange={e=>set("date",e.target.value)}/></div>
+      <div><label style={lbl}>Paire</label><input style={inp} value={f.pair} onChange={e=>set("pair",e.target.value)} placeholder="EURUSD"/></div>
+    </div>
+    <div><label style={lbl}>Type de setup</label><input style={inp} value={f.type} onChange={e=>set("type",e.target.value)} placeholder="Reversal, CHoCH, OB..."/></div>
+    <div><label style={lbl}>Position</label><Toggle options={["Long","Short"]} value={f.position} onChange={v=>set("position",v)} colorFn={o=>o==="Long"?"green":"red"}/></div>
+    <div><label style={lbl}>Session</label><Toggle options={SESSIONS} value={f.session} onChange={v=>set("session",v)}/></div>
+    <div>
+      <label style={lbl}>Structure du marché</label>
+      <select style={inp} value={f.structure} onChange={e=>set("structure",e.target.value)}>
+        <option value="">-- Sélectionner --</option>
+        {STRUCTURES.map(s=><option key={s}>{s}</option>)}
+      </select>
+    </div>
+    <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10}}>
+      <div><label style={lbl}>RR</label><input type="number" style={inp} value={f.rr} onChange={e=>set("rr",e.target.value)} placeholder="2.5" step="0.1"/></div>
+      <div><label style={lbl}>PnL %</label><input type="number" style={inp} value={f.pnl} onChange={e=>set("pnl",e.target.value)} placeholder="+1.5" step="0.01"/></div>
+    </div>
+    <div><label style={lbl}>Résultat</label><Toggle options={OUTCOMES} value={f.outcome} onChange={v=>set("outcome",v)} colorFn={oc}/></div>
+    <div>
+      <label style={lbl}>News importantes ?</label>
+      <Toggle options={["Oui","Non"]} value={f.hasNews?"Oui":"Non"} onChange={v=>set("hasNews",v==="Oui")}/>
+      {f.hasNews&&<input style={{...inp,marginTop:8}} value={f.news} onChange={e=>set("news",e.target.value)} placeholder="CPI, NFP, FOMC..."/>}
+    </div>
+    <div><label style={lbl}>Confluences</label><input style={inp} value={f.confluences} onChange={e=>set("confluences",e.target.value)} placeholder="OB, FVG, Liquidity sweep..."/></div>
+    <div><label style={lbl}>Notes & impressions</label><textarea style={{...inp,resize:"vertical",minHeight:80}} value={f.notes} onChange={e=>set("notes",e.target.value)} placeholder="Ton analyse, émotions, ce qui s'est passé..."/></div>
+    <div>
+      <label style={lbl}>Screenshots</label>
+      <div onClick={()=>fRef.current?.click()} style={{border:`2px dashed ${C.border}`,borderRadius:12,padding:20,textAlign:"center",cursor:"pointer",color:C.muted,fontSize:13}}>
+        📸 Ajouter des screenshots<br/><span style={{fontSize:11}}>Multi-timeframe recommandé</span>
+      </div>
+      <input ref={fRef} type="file" accept="image/*" multiple style={{display:"none"}} onChange={handleImgs}/>
+      {([...(f.images||[]),...pImgs]).length>0&&
+        <div style={{display:"flex",gap:8,flexWrap:"wrap",marginTop:8}}>
+          {[...(f.images||[]),...pImgs].map((src,i)=><img key={i} src={src} style={{width:64,height:64,borderRadius:8,objectFit:"cover",border:`1px solid ${C.border}`}}/>)}
+        </div>}
+    </div>
+    <div style={{display:"flex",gap:10}}>
+      <button style={btn("secondary")} onClick={onClose}>Annuler</button>
+      <button style={{...btn("primary"),flex:2}} onClick={submit}>{initial?"Mettre à jour":"Enregistrer ✓"}</button>
+    </div>
+  </Modal>;
+}
+
+// ─── TRADE DETAIL ───
+function TradeDetail({trade,open,onClose,onEdit,onDelete}){
+  if(!trade) return null;
+  const pc=Number(trade.pnl)>0?C.green:Number(trade.pnl)<0?C.red:C.yellow;
+  return <Modal open={open} onClose={onClose} title={`${trade.pair} · ${trade.type||""}`}>
+    <div style={{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:8}}>
+      <StatCard label="PnL" value={`${Number(trade.pnl)>=0?"+":""}${Number(trade.pnl).toFixed(2)}%`} color={pc}/>
+      <StatCard label="RR" value={`${trade.rr}R`} color={C.accent}/>
+      <StatCard label="Résultat" value={`${oEmoji(trade.outcome)} ${trade.outcome}`}/>
+    </div>
+    <div style={{...card,display:"grid",gridTemplateColumns:"1fr 1fr",gap:10,margin:0}}>
+      {[["📅 Date",fmt(trade.date)],["🕐 Session",trade.session],["📍 Position",trade.position],["🏗 Structure",trade.structure],trade.confluences&&["🔗 Confluences",trade.confluences],trade.news&&["📰 News",trade.news]].filter(Boolean).map(([l,v])=>
+        <div key={l}><div style={{fontSize:10,color:C.muted,marginBottom:2}}>{l}</div><div style={{fontSize:13,fontWeight:500}}>{v||"—"}</div></div>
+      )}
+    </div>
+    {trade.notes&&<div style={card}><div style={{fontSize:11,color:C.muted,marginBottom:6,textTransform:"uppercase",letterSpacing:0.8}}>Notes</div><div style={{fontSize:13,lineHeight:1.6,color:C.muted,whiteSpace:"pre-wrap"}}>{trade.notes}</div></div>}
+    {trade.images?.length>0&&<div>
+      <div style={{fontSize:11,color:C.muted,textTransform:"uppercase",letterSpacing:0.8,marginBottom:8}}>Screenshots</div>
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>
+        {trade.images.map((src,i)=><img key={i} src={src} style={{width:"100%",borderRadius:10,border:`1px solid ${C.border}`}}/>)}
+      </div>
+    </div>}
+    <div style={{display:"flex",gap:8}}>
+      <button style={btn("secondary")} onClick={()=>onEdit(trade)}>✏ Modifier</button>
+      <button style={btn("danger")} onClick={()=>onDelete(trade.id)}>🗑 Supprimer</button>
+    </div>
+  </Modal>;
+}
+
+// ─── DASHBOARD ───
+function Dashboard({trades,plan,onOpenTrade,filter,setFilter}){
+  const FILTERS=["Tous","Long","Short","London","NY","Asian","Win","Loss","B/E"];
+  const ft=filter==="Tous"?trades:trades.filter(t=>{
+    if(t.position===filter) return true;
+    if(t.session===filter) return true;
+    if(filter==="Win") return t.outcome==="Win"||t.outcome==="Small Win";
+    if(filter==="Loss") return t.outcome==="Loss";
+    if(filter==="B/E") return t.outcome==="B/E";
+    return false;
+  });
+  const wins=ft.filter(t=>t.outcome==="Win"||t.outcome==="Small Win").length;
+  const losses=ft.filter(t=>t.outcome==="Loss").length;
+  const wr=ft.length?Math.round(wins/ft.length*100):0;
+  const tPnl=ft.reduce((s,t)=>s+(Number(t.pnl)||0),0);
+  const aRR=ft.length?(ft.reduce((s,t)=>s+(Number(t.rr)||0),0)/ft.length).toFixed(2):"0";
+  const today=new Date().toISOString().split("T")[0];
+  const wStart=(()=>{const d=new Date();d.setDate(d.getDate()-d.getDay());return d;})();
+  const now=new Date();
+  const tDD=Math.abs(Math.min(0,trades.filter(t=>t.date===today).reduce((s,t)=>s+Number(t.pnl),0)));
+  const wDD=Math.abs(Math.min(0,trades.filter(t=>new Date(t.date+"T00:00:00")>=wStart).reduce((s,t)=>s+Number(t.pnl),0)));
+  const mDD=Math.abs(Math.min(0,trades.filter(t=>{const d=new Date(t.date+"T00:00:00");return d.getMonth()===now.getMonth()&&d.getFullYear()===now.getFullYear();}).reduce((s,t)=>s+Number(t.pnl),0)));
+
+  return <div>
+    <div style={{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:10,padding:16}}>
+      <StatCard label="Win Rate" value={wr+"%"} sub={`${wins}W / ${losses}L`} color={wr>=50?C.green:C.red}/>
+      <StatCard label="PnL Total" value={`${tPnl>=0?"+":""}${tPnl.toFixed(2)}%`} sub={`${ft.length} trades`} color={tPnl>=0?C.green:C.red}/>
+      <StatCard label="RR Moyen" value={aRR+"R"} color={C.accent}/>
+    </div>
+    <div style={{padding:"0 16px 12px"}}>
+      <PBar label="DD Jour" used={tDD} max={plan.ddDay}/>
+      <PBar label="DD Semaine" used={wDD} max={plan.ddWeek}/>
+      <PBar label="DD Mois" used={mDD} max={plan.ddMonth}/>
+    </div>
+    <div style={{display:"flex",gap:8,padding:"0 16px 12px",overflowX:"auto",scrollbarWidth:"none"}}>
+      {FILTERS.map(f=><button key={f} style={chip(filter===f)} onClick={()=>setFilter(f)}>{f}</button>)}
+    </div>
+    {ft.length===0
+      ?<div style={{display:"flex",flexDirection:"column",alignItems:"center",padding:"60px 24px",gap:10,color:C.muted,textAlign:"center"}}>
+        <div style={{fontSize:40}}>📊</div>
+        <div style={{fontSize:16,fontWeight:600,color:C.muted}}>Aucun trade</div>
+        <div style={{fontSize:13}}>Appuie sur ＋ pour enregistrer ton premier trade</div>
+      </div>
+      :ft.map(t=>{
+        const pc=Number(t.pnl)>0?C.green:Number(t.pnl)<0?C.red:C.yellow;
+        const dc=(t.outcome==="Win"||t.outcome==="Small Win")?C.green:t.outcome==="B/E"?C.yellow:C.red;
+        return <div key={t.id} onClick={()=>onOpenTrade(t)} style={{display:"flex",alignItems:"center",gap:12,padding:"12px 16px",borderBottom:`1px solid ${C.border}`,cursor:"pointer"}}>
+          <div style={{width:36,height:36,borderRadius:10,background:t.position==="Long"?"rgba(0,229,160,.12)":"rgba(255,77,106,.12)",color:t.position==="Long"?C.green:C.red,display:"flex",alignItems:"center",justifyContent:"center",fontWeight:700,fontSize:11,flexShrink:0}}>{t.position==="Long"?"L":"S"}</div>
+          <div style={{flex:1,minWidth:0}}>
+            <div style={{fontWeight:600,fontSize:14}}>{t.pair} <span style={{fontSize:11,color:C.muted,fontWeight:400}}>{t.type}</span></div>
+            <div style={{fontSize:11,color:C.muted,marginTop:2}}>{fmt(t.date)} · {t.session} · {t.structure}</div>
+          </div>
+          <div style={{textAlign:"right",flexShrink:0}}>
+            <div style={{fontFamily:"monospace",fontWeight:700,fontSize:14,color:pc}}>{Number(t.pnl)>=0?"+":""}{Number(t.pnl).toFixed(2)}%</div>
+            <div style={{fontSize:11,color:C.muted,fontFamily:"monospace",display:"flex",alignItems:"center",gap:4,justifyContent:"flex-end"}}>
+              {t.rr?t.rr+"R":""}
+              <span style={{width:7,height:7,borderRadius:"50%",background:dc,display:"inline-block"}}/>
+            </div>
+          </div>
+        </div>;
+      })
+    }
+  </div>;
+}
+
+// ─── CALENDAR ───
+function CalendarPage({trades,onOpenTrade}){
+  const now=new Date();
+  const [year,setYear]=useState(now.getFullYear());
+  const [month,setMonth]=useState(now.getMonth());
+  const [sel,setSel]=useState(null);
+  const firstDay=new Date(year,month,1).getDay();
+  const dim=new Date(year,month+1,0).getDate();
+  const byDate={};
+  trades.forEach(t=>{if(!byDate[t.date])byDate[t.date]=[];byDate[t.date].push(t);});
+  function prev(){setMonth(m=>{if(m===0){setYear(y=>y-1);return 11;}return m-1;});}
+  function next(){setMonth(m=>{if(m===11){setYear(y=>y+1);return 0;}return m+1;});}
+  const dt=sel?(byDate[sel]||[]):[];
+
+  return <div style={{padding:16}}>
+    <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:16}}>
+      <button style={{background:C.card,border:`1px solid ${C.border}`,borderRadius:8,color:C.text,padding:"7px 14px",cursor:"pointer",fontSize:20}} onClick={prev}>‹</button>
+      <span style={{fontWeight:700,fontSize:15}}>{MONTHS_FR[month]} {year}</span>
+      <button style={{background:C.card,border:`1px solid ${C.border}`,borderRadius:8,color:C.text,padding:"7px 14px",cursor:"pointer",fontSize:20}} onClick={next}>›</button>
+    </div>
+    <div style={{display:"grid",gridTemplateColumns:"repeat(7,1fr)",gap:2,marginBottom:12}}>
+      {DAYS_FR.map(d=><div key={d} style={{textAlign:"center",fontSize:10,color:C.muted,padding:"4px 0"}}>{d}</div>)}
+      {Array.from({length:firstDay}).map((_,i)=><div key={"e"+i}/>)}
+      {Array.from({length:dim}).map((_,i)=>{
+        const d=i+1;
+        const ds=`${year}-${String(month+1).padStart(2,"0")}-${String(d).padStart(2,"0")}`;
+        const dts=byDate[ds]||[];
+        const pnl=dts.reduce((s,t)=>s+Number(t.pnl),0);
+        const bg=dts.length?(pnl>=0?"rgba(0,229,160,.15)":"rgba(255,77,106,.15)"):"transparent";
+        const bc=sel===ds?C.accent:dts.length?(pnl>=0?"rgba(0,229,160,.4)":"rgba(255,77,106,.4)"):"transparent";
+        return <div key={d} onClick={()=>setSel(sel===ds?null:ds)} style={{aspectRatio:"1",borderRadius:6,display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",cursor:dts.length?"pointer":"default",background:bg,border:`1px solid ${bc}`,fontSize:10}}>
+          <div style={{fontWeight:600,fontSize:11}}>{d}</div>
+          {dts.length>0&&<div style={{fontSize:8,fontFamily:"monospace",color:pnl>=0?C.green:C.red}}>{pnl>=0?"+":""}{pnl.toFixed(1)}</div>}
+        </div>;
+      })}
+    </div>
+    {dt.length>0&&<div>
+      <div style={{fontSize:12,color:C.muted,marginBottom:8,fontWeight:600}}>{fmt(sel)} — {dt.length} trade(s)</div>
+      {dt.map(t=>{
+        const c=Number(t.pnl)>=0?C.green:C.red;
+        return <div key={t.id} onClick={()=>onOpenTrade(t)} style={{display:"flex",alignItems:"center",gap:10,background:C.card,borderRadius:10,padding:"10px 12px",marginBottom:6,cursor:"pointer",border:`1px solid ${C.border}`}}>
+          <div style={{background:t.position==="Long"?"rgba(0,229,160,.12)":"rgba(255,77,106,.12)",color:t.position==="Long"?C.green:C.red,width:30,height:30,borderRadius:8,display:"flex",alignItems:"center",justifyContent:"center",fontWeight:700,fontSize:11}}>{t.position==="Long"?"L":"S"}</div>
+          <div style={{flex:1}}><div style={{fontWeight:600,fontSize:13}}>{t.pair}</div><div style={{fontSize:11,color:C.muted}}>{t.session}</div></div>
+          <div style={{fontFamily:"monospace",fontWeight:700,color:c}}>{Number(t.pnl)>=0?"+":""}{Number(t.pnl).toFixed(2)}%</div>
+        </div>;
+      })}
+    </div>}
+  </div>;
+}
+
+// ─── ANALYSIS ───
+function Analysis({trades}){
+  if(!trades.length) return <div style={{display:"flex",flexDirection:"column",alignItems:"center",padding:"60px 24px",gap:10,color:C.muted,textAlign:"center"}}><div style={{fontSize:40}}>📈</div><div style={{fontSize:16,fontWeight:600,color:C.muted}}>Pas encore de données</div><div>Enregistre des trades pour voir tes statistiques</div></div>;
+  const wins=trades.filter(t=>t.outcome==="Win"||t.outcome==="Small Win").length;
+  const losses=trades.filter(t=>t.outcome==="Loss").length;
+  const be=trades.filter(t=>t.outcome==="B/E").length;
+  const wr=(wins/trades.length*100).toFixed(1);
+  const aW=avg(trades.filter(t=>Number(t.pnl)>0).map(t=>Number(t.pnl))).toFixed(2);
+  const aL=avg(trades.filter(t=>Number(t.pnl)<0).map(t=>Number(t.pnl))).toFixed(2);
+  const bySess=["Asian","London","NY"].map(s=>{const st=trades.filter(t=>t.session===s);const sw=st.filter(t=>t.outcome==="Win"||t.outcome==="Small Win").length;return {s,count:st.length,wr:st.length?Math.round(sw/st.length*100):0,pnl:st.reduce((a,t)=>a+Number(t.pnl),0)};});
+  const byDay=DAYS_FR.map((d,i)=>{const dt=trades.filter(t=>new Date(t.date+"T00:00:00").getDay()===i);const dw=dt.filter(t=>t.outcome==="Win"||t.outcome==="Small Win").length;return {d,count:dt.length,wr:dt.length?Math.round(dw/dt.length*100):0,pnl:dt.reduce((a,t)=>a+Number(t.pnl),0)};});
+  const mMap={};trades.forEach(t=>{const k=t.date?.substring(0,7);if(k)mMap[k]=(mMap[k]||0)+Number(t.pnl);});
+  const months=Object.keys(mMap).sort().slice(-12);const mVals=months.map(m=>mMap[m]);const maxA=Math.max(...mVals.map(Math.abs),0.01);
+  const pMap={};trades.forEach(t=>{if(!pMap[t.pair])pMap[t.pair]=[];pMap[t.pair].push(t);});
+  const byPair=Object.entries(pMap).map(([p,pt])=>{const pw=pt.filter(t=>t.outcome==="Win"||t.outcome==="Small Win").length;return {p,count:pt.length,wr:Math.round(pw/pt.length*100),pnl:pt.reduce((a,t)=>a+Number(t.pnl),0)};}).sort((a,b)=>b.count-a.count).slice(0,8);
+
+  function Bar({pct,color,label,val}){
+    return <div style={{marginBottom:10}}>
+      <div style={{display:"flex",justifyContent:"space-between",marginBottom:3,fontSize:12}}>
+        <span style={{fontWeight:500}}>{label}</span>
+        <span style={{fontFamily:"monospace",fontSize:11,color:C.muted}}>{val}</span>
+      </div>
+      <div style={{height:6,background:C.bg,borderRadius:3}}>
+        <div style={{height:"100%",width:pct+"%",background:color,borderRadius:3,transition:"width .4s"}}/>
+      </div>
+    </div>;
+  }
+
+  return <div style={{padding:16,display:"flex",flexDirection:"column",gap:12}}>
+    <div style={card}>
+      <div style={{fontSize:11,color:C.muted,textTransform:"uppercase",letterSpacing:0.8,marginBottom:12}}>Vue d'ensemble</div>
+      <div style={{display:"grid",gridTemplateColumns:"repeat(2,1fr)",gap:8}}>
+        {[["Win Rate",wr+"%",wr>=50?C.green:C.red],["Total Trades",trades.length,C.accent],["Moy. Win","+"+aW+"%",C.green],["Moy. Loss",aL+"%",C.red]].map(([l,v,c])=>
+          <div key={l} style={{background:C.bg,borderRadius:10,padding:10}}>
+            <div style={{fontSize:10,color:C.muted,marginBottom:3}}>{l}</div>
+            <div style={{fontFamily:"monospace",fontWeight:700,fontSize:15,color:c}}>{v}</div>
+          </div>
+        )}
+      </div>
+    </div>
+    <div style={card}>
+      <div style={{fontSize:11,color:C.muted,textTransform:"uppercase",letterSpacing:0.8,marginBottom:12}}>🎯 Distribution résultats</div>
+      <div style={{display:"flex",gap:8,marginBottom:12}}>
+        {[["Win",wins,C.green],["B/E",be,C.yellow],["Loss",losses,C.red]].map(([l,v,c])=>
+          <div key={l} style={{flex:1,background:C.bg,borderRadius:10,padding:10,textAlign:"center"}}>
+            <div style={{fontFamily:"monospace",fontWeight:700,fontSize:18,color:c}}>{v}</div>
+            <div style={{fontSize:10,color:C.muted}}>{l}</div>
+          </div>
+        )}
+      </div>
+      <div style={{height:8,borderRadius:4,overflow:"hidden",display:"flex"}}>
+        {wins>0&&<div style={{flex:wins,background:C.green}}/>}
+        {be>0&&<div style={{flex:be,background:C.yellow}}/>}
+        {losses>0&&<div style={{flex:losses,background:C.red}}/>}
+      </div>
+    </div>
+    {months.length>0&&<div style={card}>
+      <div style={{fontSize:11,color:C.muted,textTransform:"uppercase",letterSpacing:0.8,marginBottom:12}}>📅 PnL par mois</div>
+      <div style={{display:"flex",alignItems:"flex-end",gap:4,height:90}}>
+        {mVals.map((v,i)=>{
+          const h=Math.round(Math.abs(v)/maxA*80);
+          return <div key={i} style={{flex:1,display:"flex",flexDirection:"column",alignItems:"center",gap:3}}>
+            <div style={{fontSize:8,fontFamily:"monospace",color:v>=0?C.green:C.red}}>{v.toFixed(1)}</div>
+            <div style={{height:h+"px",width:"100%",borderRadius:"3px 3px 0 0",background:v>=0?C.green:C.red,minHeight:2}}/>
+            <div style={{fontSize:8,color:C.muted}}>{months[i]?.substring(5,7)}</div>
+          </div>;
+        })}
+      </div>
+    </div>}
+    <div style={card}>
+      <div style={{fontSize:11,color:C.muted,textTransform:"uppercase",letterSpacing:0.8,marginBottom:12}}>🕐 Par session</div>
+      {bySess.filter(s=>s.count>0).map(s=><Bar key={s.s} label={s.s} pct={s.wr} color={s.wr>=50?C.green:C.red} val={`${s.count} trades · WR ${s.wr}% · ${s.pnl>=0?"+":""}${s.pnl.toFixed(2)}%`}/>)}
+    </div>
+    <div style={card}>
+      <div style={{fontSize:11,color:C.muted,textTransform:"uppercase",letterSpacing:0.8,marginBottom:12}}>📆 Par jour</div>
+      {byDay.filter(d=>d.count>0).map(d=><Bar key={d.d} label={d.d} pct={d.wr} color={d.wr>=50?C.green:C.red} val={`${d.count} trades · WR ${d.wr}%`}/>)}
+    </div>
+    <div style={card}>
+      <div style={{fontSize:11,color:C.muted,textTransform:"uppercase",letterSpacing:0.8,marginBottom:12}}>💱 Top Paires</div>
+      {byPair.map(p=><Bar key={p.p} label={p.p} pct={p.wr} color={p.wr>=50?C.green:C.red} val={`${p.count} trades · WR ${p.wr}% · ${p.pnl>=0?"+":""}${p.pnl.toFixed(2)}%`}/>)}
+    </div>
+  </div>;
+}
+
+// ─── GALLERY ───
+function Gallery({trades,onOpenTrade}){
+  const imgs=[];
+  trades.forEach(t=>(t.images||[]).forEach(src=>imgs.push({src,pair:t.pair,date:t.date,id:t.id})));
+  if(!imgs.length) return <div style={{display:"flex",flexDirection:"column",alignItems:"center",padding:"60px 24px",gap:10,color:C.muted,textAlign:"center"}}><div style={{fontSize:40}}>📸</div><div style={{fontSize:16,fontWeight:600,color:C.muted}}>Galerie vide</div><div>Les screenshots apparaîtront ici</div></div>;
+  return <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,padding:16}}>
+    {imgs.map((img,i)=>
+      <div key={i} onClick={()=>onOpenTrade({id:img.id})} style={{borderRadius:10,overflow:"hidden",border:`1px solid ${C.border}`,cursor:"pointer",background:C.card}}>
+        <img src={img.src} style={{width:"100%",height:110,objectFit:"cover",display:"block"}}/>
+        <div style={{padding:"6px 8px",fontSize:10,color:C.muted}}>{img.pair} · {fmt(img.date)}</div>
+      </div>
+    )}
+  </div>;
+}
+
+// ─── PLAN ───
+function PlanPage({plan,trades,onEdit}){
+  const now=new Date();const today=now.toISOString().split("T")[0];
+  const wS=(()=>{const d=new Date();d.setDate(d.getDate()-d.getDay());return d;})();
+  const tDD=Math.abs(Math.min(0,trades.filter(t=>t.date===today).reduce((s,t)=>s+Number(t.pnl),0)));
+  const wDD=Math.abs(Math.min(0,trades.filter(t=>new Date(t.date+"T00:00:00")>=wS).reduce((s,t)=>s+Number(t.pnl),0)));
+  const mDD=Math.abs(Math.min(0,trades.filter(t=>{const d=new Date(t.date+"T00:00:00");return d.getMonth()===now.getMonth()&&d.getFullYear()===now.getFullYear();}).reduce((s,t)=>s+Number(t.pnl),0)));
+  return <div style={{padding:16,display:"flex",flexDirection:"column",gap:12}}>
+    <div style={card}>
+      <div style={{fontSize:11,color:C.accent,textTransform:"uppercase",letterSpacing:1,fontWeight:700,marginBottom:12}}>🛡 Risk Management</div>
+      <div style={{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:8,marginBottom:12}}>
+        {[["DD/Jour",plan.ddDay+"%"],["DD/Sem.",plan.ddWeek+"%"],["DD/Mois",plan.ddMonth+"%"]].map(([l,v])=>
+          <div key={l} style={{background:C.bg,borderRadius:10,padding:10,textAlign:"center"}}>
+            <div style={{fontSize:10,color:C.muted,marginBottom:3}}>{l}</div>
+            <div style={{fontFamily:"monospace",fontWeight:700,fontSize:15,color:C.red}}>{v}</div>
+          </div>
+        )}
+      </div>
+      <div style={{fontSize:12,color:C.muted}}>Risk/trade: <strong style={{color:C.text}}>{plan.riskPer}%</strong></div>
+      <button style={{...btn("secondary"),marginTop:12,flex:"none",width:"auto",padding:"8px 14px",fontSize:12}} onClick={onEdit}>✏ Modifier le plan</button>
+    </div>
+    <div style={card}>
+      <div style={{fontSize:11,color:C.accent,textTransform:"uppercase",letterSpacing:1,fontWeight:700,marginBottom:12}}>📋 Plan de Trading</div>
+      <div style={{fontSize:13,lineHeight:1.7,color:C.muted,whiteSpace:"pre-wrap"}}>{plan.text||"Aucun plan défini. Clique sur \"Modifier le plan\" pour ajouter tes règles."}</div>
+    </div>
+    <div style={card}>
+      <div style={{fontSize:11,color:C.accent,textTransform:"uppercase",letterSpacing:1,fontWeight:700,marginBottom:12}}>📊 DD en cours</div>
+      <PBar label="Jour" used={tDD} max={plan.ddDay}/>
+      <PBar label="Semaine" used={wDD} max={plan.ddWeek}/>
+      <PBar label="Mois" used={mDD} max={plan.ddMonth}/>
+    </div>
+  </div>;
+}
+
+function PlanEdit({open,onClose,plan,onSave}){
+  const [f,setF]=useState({...plan});
+  useEffect(()=>{if(open)setF({...plan});},[open,plan]);
+  const set=(k,v)=>setF(p=>({...p,[k]:v}));
+  return <Modal open={open} onClose={onClose} title="📋 Plan de Trading">
+    <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10}}>
+      <div><label style={lbl}>DD Max / Jour (%)</label><input type="number" style={inp} value={f.ddDay} onChange={e=>set("ddDay",e.target.value)}/></div>
+      <div><label style={lbl}>DD Max / Semaine (%)</label><input type="number" style={inp} value={f.ddWeek} onChange={e=>set("ddWeek",e.target.value)}/></div>
+      <div><label style={lbl}>DD Max / Mois (%)</label><input type="number" style={inp} value={f.ddMonth} onChange={e=>set("ddMonth",e.target.value)}/></div>
+      <div><label style={lbl}>Risk par trade (%)</label><input type="number" style={inp} value={f.riskPer} onChange={e=>set("riskPer",e.target.value)}/></div>
+    </div>
+    <div><label style={lbl}>Plan & Confluences</label><textarea style={{...inp,resize:"vertical",minHeight:200}} value={f.text} onChange={e=>set("text",e.target.value)} placeholder="Tes règles d'entrée, confluences, psychologie..."/></div>
+    <div style={{display:"flex",gap:10}}>
+      <button style={btn("secondary")} onClick={onClose}>Annuler</button>
+      <button style={{...btn("primary"),flex:2}} onClick={()=>{onSave({...f,ddDay:Number(f.ddDay),ddWeek:Number(f.ddWeek),ddMonth:Number(f.ddMonth),riskPer:Number(f.riskPer)});onClose();}}>Sauvegarder ✓</button>
+    </div>
+  </Modal>;
+}
+
+// ─── SETTINGS ───
+function Settings({trades,onImport,onExportJSON,onExportCSV,onClear}){
+  const fRef=useRef();
+  const rows=[
+    {label:"📥 Importer",sub:"CSV ou JSON",action:<button style={{...btn("secondary"),flex:"none",padding:"8px 14px",fontSize:12}} onClick={()=>fRef.current?.click()}>Choisir fichier</button>},
+    {label:"📤 Export JSON",sub:"Sauvegarde complète",action:<button style={{...btn("secondary"),flex:"none",padding:"8px 14px",fontSize:12}} onClick={onExportJSON}>JSON</button>},
+    {label:"📤 Export CSV",sub:"Compatible tableur",action:<button style={{...btn("secondary"),flex:"none",padding:"8px 14px",fontSize:12}} onClick={onExportCSV}>CSV</button>},
+    {label:"🗑 Effacer tout",sub:"Supprimer tous les trades",action:<button style={{...btn("danger"),flex:"none",padding:"8px 14px",fontSize:12}} onClick={onClear}>Effacer</button>},
+  ];
+  return <div style={{padding:16}}>
+    <div style={card}>
+      {rows.map((r,i)=>
+        <div key={i} style={{display:"flex",alignItems:"center",justifyContent:"space-between",padding:"13px 0",borderBottom:i<rows.length-1?`1px solid ${C.border}`:"none"}}>
+          <div><div style={{fontSize:14}}>{r.label}</div><div style={{fontSize:11,color:C.muted,marginTop:2}}>{r.sub}</div></div>
+          {r.action}
+        </div>
+      )}
+      <input ref={fRef} type="file" accept=".csv,.json" style={{display:"none"}} onChange={e=>{onImport(e.target.files[0]);e.target.value="";}}/>
+    </div>
+    <div style={card}>
+      <div style={{fontSize:11,color:C.muted,marginBottom:8,textTransform:"uppercase",letterSpacing:0.8}}>Format CSV attendu</div>
+      <div style={{fontFamily:"monospace",fontSize:11,color:C.muted,lineHeight:1.8}}>date, pair, type, position, session, rr, pnl, outcome, notes</div>
+    </div>
+    <div style={{...card,textAlign:"center"}}>
+      <div style={{fontSize:13,fontWeight:600,marginBottom:6}}>📱 Installer sur mobile</div>
+      <div style={{fontSize:11,color:C.muted,lineHeight:1.8}}>iOS Safari : Partager → "Sur l'écran d'accueil"<br/>Android Chrome : ⋮ → "Ajouter à l'écran d'accueil"</div>
+      <div style={{fontSize:11,color:C.muted,marginTop:10}}>Trades enregistrés : <strong style={{color:C.accent}}>{trades.length}</strong></div>
+    </div>
+  </div>;
+}
+
+// ─── TOAST ───
+function Toast({msg}){
+  if(!msg) return null;
+  return <div style={{position:"fixed",bottom:90,left:"50%",transform:"translateX(-50%)",background:C.card,border:`1px solid ${C.border}`,borderRadius:10,padding:"10px 18px",fontSize:13,fontWeight:500,zIndex:400,whiteSpace:"nowrap",boxShadow:"0 4px 20px rgba(0,0,0,.5)"}}>{msg}</div>;
+}
+
+// ─── APP ───
+function App(){
+  const [trades,setTR]=useState(()=>loadTrades());
+  const [plan,setPL]=useState(()=>loadPlan());
+  const [page,setPage]=useState("dashboard");
+  const [filter,setFilter]=useState("Tous");
+  const [showForm,setShowForm]=useState(false);
+  const [editT,setEditT]=useState(null);
+  const [detailT,setDetailT]=useState(null);
+  const [showPlan,setShowPlan]=useState(false);
+  const [toast,setToast]=useState("");
+  const [sync,setSync]=useState("idle"); // idle | syncing | ok | offline
+  const tRef=useRef();
+
+  // On mount: pull latest data from Firebase cloud
+  useEffect(()=>{ hydrateFromCloud(setTR, setPL, setSync); },[]);
+
+  function setTrades(t){ setTR(t); saveAll(t, plan); }
+  function setPlan(p){   setPL(p); saveAll(trades, p); }
+  function showT(msg){setToast(msg);clearTimeout(tRef.current);tRef.current=setTimeout(()=>setToast(""),2500);}
+
+  function handleSave(trade){
+    if(editT){setTrades(trades.map(t=>t.id===trade.id?trade:t));showT("✅ Trade mis à jour");}
+    else{setTrades([trade,...trades]);showT("✅ Trade enregistré");}
+    setShowForm(false);setEditT(null);
+  }
+  function handleDelete(id){
+    if(!confirm("Supprimer ce trade ?")) return;
+    setTrades(trades.filter(t=>t.id!==id));setDetailT(null);showT("🗑 Trade supprimé");
+  }
+  function handleOpen(t){const full=trades.find(x=>x.id===t.id);if(full)setDetailT(full);}
+  function handleEdit(t){setDetailT(null);setEditT(t);setShowForm(true);}
+
+  function handleImport(file){
+    if(!file) return;
+    const r=new FileReader();
+    r.onload=e=>{
+      try{
+        let imp=[];
+        if(file.name.endsWith(".json")){const d=JSON.parse(e.target.result);imp=Array.isArray(d)?d:(d.trades||[]);}
+        else{
+          const lines=e.target.result.split("\n").filter(l=>l.trim());
+          const hdrs=lines[0].split(",").map(h=>h.trim().toLowerCase());
+          imp=lines.slice(1).map(line=>{const vals=line.split(",").map(v=>v.trim().replace(/^"|"$/g,""));const o={};hdrs.forEach((h,i)=>o[h]=vals[i]);return {id:Date.now().toString()+Math.random(),date:o.date||"",pair:(o.pair||"").toUpperCase(),type:o.type||o.setup||"",position:o.position||"Long",session:o.session||"",structure:o.structure||"",rr:parseFloat(o.rr)||0,pnl:parseFloat(o.pnl||o.profit)||0,outcome:o.outcome||"Loss",notes:o.notes||"",confluences:o.confluences||"",images:[]};}).filter(t=>t.pair);
+        }
+        setTrades([...trades,...imp.map(t=>({...t,id:t.id||Date.now().toString()+Math.random()}))]);
+        showT(`✅ ${imp.length} trades importés`);
+      }catch{showT("❌ Erreur import");}
+    };
+    r.readAsText(file);
+  }
+  function handleExJSON(){const b=new Blob([JSON.stringify({trades,plan},null,2)],{type:"application/json"});const a=document.createElement("a");a.href=URL.createObjectURL(b);a.download="tradeedge.json";a.click();}
+  function handleExCSV(){const h=["date","pair","type","position","session","structure","rr","pnl","outcome","confluences","news","notes"];const rows=trades.map(t=>h.map(k=>`"${(t[k]||"").toString().replace(/"/g,'""')}"`).join(","));const b=new Blob([[h.join(","),...rows].join("\n")],{type:"text/csv"});const a=document.createElement("a");a.href=URL.createObjectURL(b);a.download="trades.csv";a.click();}
+  function handleClear(){if(!confirm("⚠ Supprimer TOUS les trades ?")) return;setTrades([]);showT("🗑 Données supprimées");}
+
+  const NAV=[
+    {id:"dashboard",icon:"⊞",label:"Journal"},
+    {id:"calendar",icon:"📅",label:"Calendrier"},
+    {id:"analysis",icon:"📈",label:"Analyse"},
+    {id:"gallery",icon:"📸",label:"Galerie"},
+    {id:"plan",icon:"📋",label:"Plan"},
+    {id:"settings",icon:"⚙",label:"Params"},
+  ];
+
+  return <div style={{fontFamily:"'Inter',sans-serif",background:C.bg,color:C.text,height:"100dvh",display:"flex",flexDirection:"column",maxWidth:540,margin:"0 auto",position:"relative"}}>
+    {/* TOPBAR */}
+    <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",padding:"12px 16px",background:C.bg2,borderBottom:`1px solid ${C.border}`,flexShrink:0}}>
+      <div style={{display:"flex",alignItems:"center",gap:8}}>
+        <div style={{width:28,height:28,background:C.accent,borderRadius:8,display:"flex",alignItems:"center",justifyContent:"center"}}>📈</div>
+        <div style={{fontWeight:800,fontSize:18,letterSpacing:-0.5}}>Trade<span style={{color:C.accent}}>Edge</span></div>
+          <div title={sync==="ok"?"Sauvegardé ✓":sync==="syncing"?"Sync...":"Hors ligne"} style={{width:8,height:8,borderRadius:"50%",background:sync==="ok"?C.green:sync==="syncing"?C.yellow:C.muted,flexShrink:0}}/>
+      </div>
+      <button style={{background:C.accent,border:"none",borderRadius:10,color:"white",padding:"8px 16px",fontFamily:"inherit",fontSize:13,fontWeight:700,cursor:"pointer"}} onClick={()=>{setEditT(null);setShowForm(true);}}>＋ Trade</button>
+    </div>
+
+    {/* CONTENT */}
+    <div style={{flex:1,overflowY:"auto",overflowX:"hidden",paddingBottom:70}}>
+      {page==="dashboard"&&<Dashboard trades={trades} plan={plan} onOpenTrade={handleOpen} filter={filter} setFilter={setFilter}/>}
+      {page==="calendar"&&<CalendarPage trades={trades} onOpenTrade={handleOpen}/>}
+      {page==="analysis"&&<Analysis trades={trades}/>}
+      {page==="gallery"&&<Gallery trades={trades} onOpenTrade={handleOpen}/>}
+      {page==="plan"&&<PlanPage plan={plan} trades={trades} onEdit={()=>setShowPlan(true)}/>}
+      {page==="settings"&&<Settings trades={trades} onImport={handleImport} onExportJSON={handleExJSON} onExportCSV={handleExCSV} onClear={handleClear}/>}
+    </div>
+
+    {/* BOTTOM NAV */}
+    <nav style={{display:"flex",background:C.bg2,borderTop:`1px solid ${C.border}`,position:"fixed",bottom:0,left:"50%",transform:"translateX(-50%)",width:"100%",maxWidth:540,zIndex:100}}>
+      {NAV.map(n=>
+        <button key={n.id} onClick={()=>setPage(n.id)} style={{flex:1,display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",padding:"8px 4px 10px",gap:3,cursor:"pointer",border:"none",background:"none",color:page===n.id?C.accent:C.dim,fontSize:10,transition:"color .15s",fontFamily:"inherit"}}>
+          <span style={{fontSize:18}}>{n.icon}</span>{n.label}
+        </button>
+      )}
+    </nav>
+
+    {/* FAB */}
+    {page!=="settings"&&page!=="plan"&&
+      <button style={{position:"fixed",bottom:80,right:"max(16px, calc(50% - 254px))",width:52,height:52,borderRadius:16,background:C.accent,border:"none",color:"white",fontSize:24,cursor:"pointer",zIndex:150,boxShadow:"0 4px 20px rgba(124,109,255,.45)",display:"flex",alignItems:"center",justifyContent:"center"}} onClick={()=>{setEditT(null);setShowForm(true);}}>＋</button>}
+
+    <TradeForm open={showForm} onClose={()=>{setShowForm(false);setEditT(null);}} onSave={handleSave} initial={editT}/>
+    <TradeDetail trade={detailT} open={!!detailT} onClose={()=>setDetailT(null)} onEdit={handleEdit} onDelete={handleDelete}/>
+    <PlanEdit open={showPlan} onClose={()=>setShowPlan(false)} plan={plan} onSave={p=>{setPlan(p);showT("✅ Plan sauvegardé");}}/>
+    <Toast msg={toast}/>
+  </div>;
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+</body>
+</html>
